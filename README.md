@@ -14,7 +14,7 @@ It is one HTML file. There is nothing to install and no server, and it works off
 
 **Or keep a copy to use offline:**
 
-1. Download **[`dist/dpp-explorer.html`](dist/dpp-explorer.html)** (on GitHub: open the file, then use the download button).
+1. Download **[dpp-explorer.html](https://github.com/petheridge/dpp-explorer/releases/latest/download/dpp-explorer.html)** from the [latest release](https://github.com/petheridge/dpp-explorer/releases/latest). Earlier versions are on the [releases page](https://github.com/petheridge/dpp-explorer/releases).
 2. Open it in Chrome, Edge, Firefox or Safari.
 3. Drop the zip onto the page, or click **Choose zip file**.
 

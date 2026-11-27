@@ -10,9 +10,13 @@ It is one HTML file. There is nothing to install and no server, and it works off
 
 ## Getting started
 
+**Use it online:** open **[petheridge.github.io/dpp-explorer](https://petheridge.github.io/dpp-explorer/)** and drop the DPP Registry's semantic data artefacts zip onto the page. The page is static: the zip is read by your browser and is not uploaded anywhere.
+
+**Or keep a copy to use offline:**
+
 1. Download **[`dist/dpp-explorer.html`](dist/dpp-explorer.html)** (on GitHub: open the file, then use the download button).
 2. Open it in Chrome, Edge, Firefox or Safari.
-3. Drop the DPP Registry's semantic data artefacts zip onto the page, or click **Choose zip file**.
+3. Drop the zip onto the page, or click **Choose zip file**.
 
 To give colleagues a ready-to-use copy, open the **⋯** menu and choose **Save viewer with this package**. You get a single HTML file with that zip built in, which opens straight to the data.
 

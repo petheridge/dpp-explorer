@@ -10,6 +10,8 @@ It is one HTML file. There is nothing to install and no server, and it works off
 
 ## Getting started
 
+You need the **DPP Registry – Semantic Data Artifacts** zip. Download it from the European Commission's [Digital Product Passport resources and documentation page](https://single-market-economy.ec.europa.eu/single-market/digital-product-passport/resources-documentation_en), which also has the *Semantic Data Guide* that explains it. Check there for newer releases.
+
 **Use it online:** open **[petheridge.github.io/dpp-explorer](https://petheridge.github.io/dpp-explorer/)** and drop the DPP Registry's semantic data artefacts zip onto the page. The page is static: the zip is read by your browser and is not uploaded anywhere.
 
 **Or keep a copy to use offline:**
@@ -97,7 +99,7 @@ python3 tools/build.py --embed package.zip    # dist/dpp-explorer-package.html (
 
 DPP Explorer is an independent, unofficial tool. It is not affiliated with, endorsed by, or produced on behalf of the European Commission or the Digital Product Passport Registry. The published semantic package and the applicable EU legislation are the only authoritative sources. Nothing in this tool is legal advice. It is provided "as is", without warranty of any kind.
 
-This repository does not include the Commission's package; load it from the official source.
+This repository does not include the Commission's package; download it from the [Commission's DPP resources and documentation page](https://single-market-economy.ec.europa.eu/single-market/digital-product-passport/resources-documentation_en).
 
 ## Licence
 

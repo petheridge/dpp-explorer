@@ -1,0 +1,6 @@
+node_modules/
+build/
+dist/*
+!dist/dpp-explorer.html
+*.zip
+.DS_Store

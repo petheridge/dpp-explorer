@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!--
+  DPP Explorer 2.0 - offline viewer for Digital Product Passport semantic packages.
+  Copyright (c) 2026 DPP Explorer contributors. Released under the MIT License (full text in the
+  "dpp-licences" block below and in the app under About).
+  Bundles open-source components (n3, fflate, buffer, base64-js, ieee754, events, readable-stream,
+  string_decoder, safe-buffer, process, abort-controller); their licence notices are included below.
+  Independent, unofficial tool: not affiliated with or endorsed by the European Commission or the
+  DPP Registry. Provided "as is", without warranty. Not legal advice.
+-->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DPP Explorer</title>
+<meta name="description" content="Offline, single-file viewer for Digital Product Passport semantic packages (JSON Schema, SHACL, SKOS, JSON-LD).">
+<style>/*CSS*/</style>
+</head>
+<body>
+<div id="app"><div class="loading">Reading the package…</div></div>
+<!-- The package zip is embedded below as base64. Drop another zip on the page to replace it. -->
+<script id="dpp-licences" type="application/json">/*LICENCES*/</script>
+<script id="dpp-zip" type="application/octet-stream" data-name="/*ZIPNAME*/">/*ZIP*/</script>
+<script>/*LIB*/</script>
+<script>/*ENGINE*/</script>
+<script>/*VALIDATOR*/</script>
+<script>/*APP*/</script>
+</body>
+</html>

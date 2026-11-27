@@ -1,0 +1,7 @@
+DPP Explorer is an independent, unofficial reading aid. It is not affiliated with, endorsed by, or produced on behalf of the European Commission or the Digital Product Passport Registry. The published semantic package and the applicable EU legislation are the only authoritative sources.
+
+"Check a passport" reproduces the package's rules as closely as practical, but it is not the registry's validation. A passport that passes here may still be rejected at registration, and passing does not show compliance with the law. Nothing in this tool is legal advice.
+
+All files are processed locally in your browser. Nothing is uploaded or sent anywhere.
+
+The software is provided "as is", without warranty of any kind. See the licence.

@@ -1,0 +1,17 @@
+{
+  "name": "dpp-explorer",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Offline, single-file viewer for EU Digital Product Passport semantic packages (JSON Schema, SHACL, SKOS, JSON-LD).",
+  "license": "MIT",
+  "scripts": {
+    "build": "python3 tools/build.py"
+  },
+  "dependencies": {
+    "fflate": "0.8.3",
+    "n3": "1.26.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.0"
+  }
+}

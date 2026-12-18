@@ -19,6 +19,18 @@
   const tkey = (t) => (t.termType === 'BlankNode' ? '_:' + t.value : t.value);
   const uniq = (a) => [...new Set(a)];
   const viewRank = (v) => { const i = VIEW_ORDER.indexOf(v); return i < 0 ? 50 : i; };
+  // Error code attached to a schema node. Release 1.x: message.type; release 2.x: ajv-errors
+  // style errorMessage, either one string or one code per keyword (pass kw to pick one).
+  function errCode(node, kw) {
+    if (!node || typeof node !== 'object') return undefined;
+    if (node.message && node.message.type) return node.message.type;
+    const em = node.errorMessage;
+    if (typeof em === 'string') return em;
+    if (em && typeof em === 'object') { if (kw && typeof em[kw] === 'string') return em[kw]; const v = Object.values(em).find((x) => typeof x === 'string'); if (v) return v; }
+    return undefined;
+  }
+  // `{ if: X, else: false }` (no `then`) is release 2.x's way of saying "must match X" with its own error code.
+  const isIfElseFalse = (n) => n && typeof n === 'object' && n.if && typeof n.if === 'object' && n.else === false && !('then' in n);
 
   class Graph {
     constructor() { this.s = new Map(); this.fileOf = new Map(); }
@@ -46,7 +58,9 @@
 
   /* ---------- path classification ---------- */
   function classify(path) {
-    const m = path.match(/(?:^|\/)(core|product\/([^\/]+)(?:\/subgroup\/([^\/]+))?)\/(\d+\.\d+\.\d+[^\/]*)\/(schemas|shapes|vocabs|contexts|tests)\/(.+)$/);
+    // Release 1.x: core/…, product/<group>/…, product/<group>/subgroup/<code>/…
+    // Release 2.x: core/…, products/<group>/…, products/<group>/subgroups/<code>/…
+    const m = path.match(/(?:^|\/)(core|products?\/([^\/]+)(?:\/subgroups?\/([^\/]+))?)\/(\d+\.\d+\.\d+[^\/]*)\/(schemas|shapes|vocabs|contexts|tests)\/(.+)$/);
     if (!m) return { kind: 'other', layerKey: null };
     return {
       layerKey: m[1], product: m[2] || null, subgroup: m[3] || null, version: m[4], kind: m[5], rel: m[6],
@@ -138,7 +152,10 @@
       M.concepts[s] = c;
       for (const sc of c.schemes) if (M.schemes[sc]) M.schemes[sc].concepts.push(c);
     }
+    M.byNotation = {};
     for (const sc of Object.values(M.schemes)) {
+      sc.byNotation = {};
+      for (const c of sc.concepts) { const k = String(c.notation).toLowerCase(); sc.byNotation[k] = c; if (!M.byNotation[k]) M.byNotation[k] = c; }
       sc.kind = /error/i.test(sc.notation) ? 'errors' : /(^|-)vocabulary$/i.test(sc.notation) ? 'attributes' : 'codelist';
       if (sc.kind === 'errors') for (const c of sc.concepts) M.errors[c.notation] = { code: c.notation, text: c.definition || c.label, scheme: sc.title, file: sc.file, usedBy: new Set() };
       if (sc.kind === 'attributes') for (const c of sc.concepts) { if (!M.attrConcepts[c.notation] || /common/.test(M.attrConcepts[c.notation].iri)) M.attrConcepts[c.notation] = c; }
@@ -196,6 +213,30 @@
 
     // 6. SHACL shapes -> rules + checks
     readShapes(M);
+    // Release 2.x writes coded values as their notation ("validStatus") instead of the concept IRI.
+    M.codesAsNotation = M.checks.some((c) => c.type === 'inScheme' && c.byNotation) ||
+      (!M.checks.some((c) => c.type === 'inScheme') && !M.schemaMetas.some((m) => /"pattern":\s*"\^https?:[^"]*#/.test(JSON.stringify(m.json))));
+    // One release identifier per layer: SHACL qualified shapes (1.x) or JSON Schema `contains` (2.x).
+    M.releaseRules = {};
+    for (const c of M.checks) if (c.type === 'qualified' && c.key === 'contentSpecificationIds') { const L = releaseLayerFor(M, c.pattern) || c.src.layerKey; if (!M.releaseRules[L]) M.releaseRules[L] = { pattern: c.pattern, layerKey: L, code: c.code }; }
+    for (const meta of M.schemaMetas) {
+      const node = meta.json.properties && meta.json.properties.contentSpecificationIds; if (!node) continue;
+      for (const part of [node, ...(node.allOf || [])]) {
+        const pat = part.contains && part.contains.pattern; if (!pat) continue;
+        const L = releaseLayerFor(M, pat) || meta.layerKey;
+        if (!M.releaseRules[L]) M.releaseRules[L] = { pattern: pat, layerKey: L, code: errCode(node, 'contains') };
+      }
+    }
+
+    // Identifier each layer is declared by in contentSpecificationIds: the layer manifest's id where there is one
+    // (release 2.x), else built from the folder path, with /semantics/ when the release rules use it.
+    const relPats = Object.values(M.releaseRules).map((r) => r.pattern).join(' ');
+    const base = 'https://repository.product-passport.ec.europa.eu/' + (/\/semantics\//.test(relPats) ? 'semantics/' : '');
+    for (const L of Object.values(M.layers)) {
+      L.specId = base + L.key + '/' + L.version;
+      const mf = M.files.find((f) => f.name === 'manifest.json' && ('/' + f.path).endsWith('/' + L.key + '/' + L.version + '/manifest.json'));
+      if (mf) { try { const j = JSON.parse(mf.text); if (typeof j.id === 'string' && /^https?:/.test(j.id)) L.specId = j.id; } catch (e) { /* not JSON */ } }
+    }
 
     // 7. JSON-LD contexts
     for (const f of M.files.filter((x) => x.kind === 'contexts')) {
@@ -217,6 +258,16 @@
       a.example = findExample(M, a.key);
     }
     return M;
+  }
+
+  // Which layer a release-identifier pattern belongs to, e.g. ".../products/batteries/subgroups/(evb|lmt|ind)/..." -> the product's sub-groups
+  function releaseLayerFor(M, pat) {
+    const s = pat.replace(/\\(.)/g, '$1');
+    // a pattern that accepts several sub-groups, e.g. ".../subgroups/(evb|lmt|ind)/..."
+    const sg = M.subgroups.find((l) => new RegExp('/' + l.product + '/subgroups?/\\(').test(s));
+    if (sg) return '__subgroups:' + sg.product;
+    const hits = M.layerOrder.filter((k) => s.includes('/' + k + '/'));
+    return hits.length ? hits.sort((a, b) => b.length - a.length)[0] : null;
   }
 
   function anyOfNames(node) {
@@ -242,6 +293,7 @@
     }
     function deref(node, baseId) {
       let merged = { ...node }; let b = baseId; let refName = null; let g = 0;
+      if (isIfElseFalse(merged)) { const { if: cond, else: _e, ...rest } = merged; merged = { ...rest, allOf: [cond, ...(rest.allOf || [])] }; }
       while (merged.$ref && g++ < 10) {
         const r = resolveRef(merged.$ref, b); if (!r.node) { merged.__unresolved = merged.$ref; break; }
         refName = refName || r.defName;
@@ -271,7 +323,7 @@
     function field(name, node, baseId, parentKey, reqSet, altSet, depth) {
       const key = parentKey ? parentKey + '.' + name : name;
       const d = deref(node, baseId);
-      const f = { name, key, parentKey, node, merged: d.merged, base: d.baseId, refName: d.refName, code: (node.message && node.message.type) || (d.merged.message && d.merged.message.type), required: reqSet.has(name), conditional: altSet.has(name), children: [], depth };
+      const f = { name, key, parentKey, node, merged: d.merged, base: d.baseId, refName: d.refName, code: errCode(node) || errCode(d.merged), required: reqSet.has(name), conditional: altSet.has(name), children: [], depth };
       let target = d.merged, base = d.baseId;
       if (target.type === 'array' && target.items) { const it = deref(target.items, base); f.items = it; target = it.merged; base = it.baseId; }
       f.target = target;
@@ -366,7 +418,8 @@
     for (const q of G.objs(node, sh('sparql'))) {
       const sel = G.lit(q, sh('select')) || '';
       const m = sel.match(/skos:inScheme\s*<([^>]+)>/);
-      if (m) M.checks.push({ type: 'inScheme', key, scheme: m[1], code, src });
+      // release 1.x compares the full concept IRI; release 2.x compares skos:notation, usually case-insensitively
+      if (m) M.checks.push({ type: 'inScheme', key, scheme: m[1], code, src, byNotation: /skos:notation/.test(sel), ci: /LCASE|UCASE/i.test(sel) });
     }
     const qv = G.one(node, sh('qualifiedValueShape'));
     if (qv) {
@@ -495,5 +548,15 @@
     return null;
   }
 
-  root.DPPEngine = { buildModel, parseScope, scopeClass, localName, humanize, attrCodes, getPath, esc, iriLabel, viewRank, collectCodes };
+  // Concept for a coded value: full IRI (1.x) or notation (2.x), optionally within one code list.
+  function codeConcept(M, v, schemeIri) {
+    if (typeof v !== 'string') return null;
+    if (M.concepts[v]) return M.concepts[v];
+    const sc = schemeIri && M.schemes[schemeIri]; const k = v.toLowerCase();
+    return (sc ? sc.byNotation[k] : null) || (M.byNotation && M.byNotation[k]) || null;
+  }
+  // What to write in a passport for this concept.
+  const codeValue = (M, c) => (c ? (M.codesAsNotation ? c.notation : c.iri) : '');
+
+  root.DPPEngine = { buildModel, codeConcept, codeValue, errCode, parseScope, scopeClass, localName, humanize, attrCodes, getPath, esc, iriLabel, viewRank, collectCodes };
 })(typeof window !== 'undefined' ? window : globalThis);

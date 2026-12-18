@@ -326,6 +326,18 @@ buffer/index.js:
   const tkey = (t) => (t.termType === 'BlankNode' ? '_:' + t.value : t.value);
   const uniq = (a) => [...new Set(a)];
   const viewRank = (v) => { const i = VIEW_ORDER.indexOf(v); return i < 0 ? 50 : i; };
+  // Error code attached to a schema node. Release 1.x: message.type; release 2.x: ajv-errors
+  // style errorMessage, either one string or one code per keyword (pass kw to pick one).
+  function errCode(node, kw) {
+    if (!node || typeof node !== 'object') return undefined;
+    if (node.message && node.message.type) return node.message.type;
+    const em = node.errorMessage;
+    if (typeof em === 'string') return em;
+    if (em && typeof em === 'object') { if (kw && typeof em[kw] === 'string') return em[kw]; const v = Object.values(em).find((x) => typeof x === 'string'); if (v) return v; }
+    return undefined;
+  }
+  // `{ if: X, else: false }` (no `then`) is release 2.x's way of saying "must match X" with its own error code.
+  const isIfElseFalse = (n) => n && typeof n === 'object' && n.if && typeof n.if === 'object' && n.else === false && !('then' in n);
 
   class Graph {
     constructor() { this.s = new Map(); this.fileOf = new Map(); }
@@ -353,7 +365,9 @@ buffer/index.js:
 
   /* ---------- path classification ---------- */
   function classify(path) {
-    const m = path.match(/(?:^|\/)(core|product\/([^\/]+)(?:\/subgroup\/([^\/]+))?)\/(\d+\.\d+\.\d+[^\/]*)\/(schemas|shapes|vocabs|contexts|tests)\/(.+)$/);
+    // Release 1.x: core/…, product/<group>/…, product/<group>/subgroup/<code>/…
+    // Release 2.x: core/…, products/<group>/…, products/<group>/subgroups/<code>/…
+    const m = path.match(/(?:^|\/)(core|products?\/([^\/]+)(?:\/subgroups?\/([^\/]+))?)\/(\d+\.\d+\.\d+[^\/]*)\/(schemas|shapes|vocabs|contexts|tests)\/(.+)$/);
     if (!m) return { kind: 'other', layerKey: null };
     return {
       layerKey: m[1], product: m[2] || null, subgroup: m[3] || null, version: m[4], kind: m[5], rel: m[6],
@@ -445,7 +459,10 @@ buffer/index.js:
       M.concepts[s] = c;
       for (const sc of c.schemes) if (M.schemes[sc]) M.schemes[sc].concepts.push(c);
     }
+    M.byNotation = {};
     for (const sc of Object.values(M.schemes)) {
+      sc.byNotation = {};
+      for (const c of sc.concepts) { const k = String(c.notation).toLowerCase(); sc.byNotation[k] = c; if (!M.byNotation[k]) M.byNotation[k] = c; }
       sc.kind = /error/i.test(sc.notation) ? 'errors' : /(^|-)vocabulary$/i.test(sc.notation) ? 'attributes' : 'codelist';
       if (sc.kind === 'errors') for (const c of sc.concepts) M.errors[c.notation] = { code: c.notation, text: c.definition || c.label, scheme: sc.title, file: sc.file, usedBy: new Set() };
       if (sc.kind === 'attributes') for (const c of sc.concepts) { if (!M.attrConcepts[c.notation] || /common/.test(M.attrConcepts[c.notation].iri)) M.attrConcepts[c.notation] = c; }
@@ -503,6 +520,30 @@ buffer/index.js:
 
     // 6. SHACL shapes -> rules + checks
     readShapes(M);
+    // Release 2.x writes coded values as their notation ("validStatus") instead of the concept IRI.
+    M.codesAsNotation = M.checks.some((c) => c.type === 'inScheme' && c.byNotation) ||
+      (!M.checks.some((c) => c.type === 'inScheme') && !M.schemaMetas.some((m) => /"pattern":\s*"\^https?:[^"]*#/.test(JSON.stringify(m.json))));
+    // One release identifier per layer: SHACL qualified shapes (1.x) or JSON Schema `contains` (2.x).
+    M.releaseRules = {};
+    for (const c of M.checks) if (c.type === 'qualified' && c.key === 'contentSpecificationIds') { const L = releaseLayerFor(M, c.pattern) || c.src.layerKey; if (!M.releaseRules[L]) M.releaseRules[L] = { pattern: c.pattern, layerKey: L, code: c.code }; }
+    for (const meta of M.schemaMetas) {
+      const node = meta.json.properties && meta.json.properties.contentSpecificationIds; if (!node) continue;
+      for (const part of [node, ...(node.allOf || [])]) {
+        const pat = part.contains && part.contains.pattern; if (!pat) continue;
+        const L = releaseLayerFor(M, pat) || meta.layerKey;
+        if (!M.releaseRules[L]) M.releaseRules[L] = { pattern: pat, layerKey: L, code: errCode(node, 'contains') };
+      }
+    }
+
+    // Identifier each layer is declared by in contentSpecificationIds: the layer manifest's id where there is one
+    // (release 2.x), else built from the folder path, with /semantics/ when the release rules use it.
+    const relPats = Object.values(M.releaseRules).map((r) => r.pattern).join(' ');
+    const base = 'https://repository.product-passport.ec.europa.eu/' + (/\/semantics\//.test(relPats) ? 'semantics/' : '');
+    for (const L of Object.values(M.layers)) {
+      L.specId = base + L.key + '/' + L.version;
+      const mf = M.files.find((f) => f.name === 'manifest.json' && ('/' + f.path).endsWith('/' + L.key + '/' + L.version + '/manifest.json'));
+      if (mf) { try { const j = JSON.parse(mf.text); if (typeof j.id === 'string' && /^https?:/.test(j.id)) L.specId = j.id; } catch (e) { /* not JSON */ } }
+    }
 
     // 7. JSON-LD contexts
     for (const f of M.files.filter((x) => x.kind === 'contexts')) {
@@ -524,6 +565,16 @@ buffer/index.js:
       a.example = findExample(M, a.key);
     }
     return M;
+  }
+
+  // Which layer a release-identifier pattern belongs to, e.g. ".../products/batteries/subgroups/(evb|lmt|ind)/..." -> the product's sub-groups
+  function releaseLayerFor(M, pat) {
+    const s = pat.replace(/\\(.)/g, '$1');
+    // a pattern that accepts several sub-groups, e.g. ".../subgroups/(evb|lmt|ind)/..."
+    const sg = M.subgroups.find((l) => new RegExp('/' + l.product + '/subgroups?/\\(').test(s));
+    if (sg) return '__subgroups:' + sg.product;
+    const hits = M.layerOrder.filter((k) => s.includes('/' + k + '/'));
+    return hits.length ? hits.sort((a, b) => b.length - a.length)[0] : null;
   }
 
   function anyOfNames(node) {
@@ -549,6 +600,7 @@ buffer/index.js:
     }
     function deref(node, baseId) {
       let merged = { ...node }; let b = baseId; let refName = null; let g = 0;
+      if (isIfElseFalse(merged)) { const { if: cond, else: _e, ...rest } = merged; merged = { ...rest, allOf: [cond, ...(rest.allOf || [])] }; }
       while (merged.$ref && g++ < 10) {
         const r = resolveRef(merged.$ref, b); if (!r.node) { merged.__unresolved = merged.$ref; break; }
         refName = refName || r.defName;
@@ -578,7 +630,7 @@ buffer/index.js:
     function field(name, node, baseId, parentKey, reqSet, altSet, depth) {
       const key = parentKey ? parentKey + '.' + name : name;
       const d = deref(node, baseId);
-      const f = { name, key, parentKey, node, merged: d.merged, base: d.baseId, refName: d.refName, code: (node.message && node.message.type) || (d.merged.message && d.merged.message.type), required: reqSet.has(name), conditional: altSet.has(name), children: [], depth };
+      const f = { name, key, parentKey, node, merged: d.merged, base: d.baseId, refName: d.refName, code: errCode(node) || errCode(d.merged), required: reqSet.has(name), conditional: altSet.has(name), children: [], depth };
       let target = d.merged, base = d.baseId;
       if (target.type === 'array' && target.items) { const it = deref(target.items, base); f.items = it; target = it.merged; base = it.baseId; }
       f.target = target;
@@ -673,7 +725,8 @@ buffer/index.js:
     for (const q of G.objs(node, sh('sparql'))) {
       const sel = G.lit(q, sh('select')) || '';
       const m = sel.match(/skos:inScheme\s*<([^>]+)>/);
-      if (m) M.checks.push({ type: 'inScheme', key, scheme: m[1], code, src });
+      // release 1.x compares the full concept IRI; release 2.x compares skos:notation, usually case-insensitively
+      if (m) M.checks.push({ type: 'inScheme', key, scheme: m[1], code, src, byNotation: /skos:notation/.test(sel), ci: /LCASE|UCASE/i.test(sel) });
     }
     const qv = G.one(node, sh('qualifiedValueShape'));
     if (qv) {
@@ -802,7 +855,17 @@ buffer/index.js:
     return null;
   }
 
-  root.DPPEngine = { buildModel, parseScope, scopeClass, localName, humanize, attrCodes, getPath, esc, iriLabel, viewRank, collectCodes };
+  // Concept for a coded value: full IRI (1.x) or notation (2.x), optionally within one code list.
+  function codeConcept(M, v, schemeIri) {
+    if (typeof v !== 'string') return null;
+    if (M.concepts[v]) return M.concepts[v];
+    const sc = schemeIri && M.schemes[schemeIri]; const k = v.toLowerCase();
+    return (sc ? sc.byNotation[k] : null) || (M.byNotation && M.byNotation[k]) || null;
+  }
+  // What to write in a passport for this concept.
+  const codeValue = (M, c) => (c ? (M.codesAsNotation ? c.notation : c.iri) : '');
+
+  root.DPPEngine = { buildModel, codeConcept, codeValue, errCode, parseScope, scopeClass, localName, humanize, attrCodes, getPath, esc, iriLabel, viewRank, collectCodes };
 })(typeof window !== 'undefined' ? window : globalThis);
 </script>
 <script>/* Lightweight passport checker: JSON Schema (2020-12 subset used by the Commission files)
@@ -815,7 +878,7 @@ buffer/index.js:
     date: /^\d{4}-\d{2}-\d{2}$/,
     uri: /^[A-Za-z][A-Za-z0-9+.-]*:[^\s]*$/,
     'uri-reference': /^[^\s]*$/,
-    email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+    email: /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i
   };
   const typeOf = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v === 'number' ? (Number.isInteger(v) ? 'integer' : 'number') : typeof v);
   const typeOk = (v, t) => { const a = typeOf(v); return t === a || (t === 'number' && a === 'integer'); };
@@ -828,7 +891,9 @@ buffer/index.js:
       if (schema === true || schema == null) return;
       if (schema === false) { errs.push({ path, code, msg: 'No value is allowed here' }); return; }
       if (depth > 60) return;
-      const c = (schema.message && schema.message.type) || code;
+      const E = root.DPPEngine;
+      const c = E.errCode(schema) || code;
+      const ck = (kw) => E.errCode(schema, kw) || code; // code for a failure of one keyword (ajv-errors errorMessage)
       if (schema.$id) baseId = schema.$id;
       if (schema.$ref) {
         const r = S.resolveRef(schema.$ref, baseId);
@@ -840,45 +905,71 @@ buffer/index.js:
         if (!schema[kw]) continue;
         const results = schema[kw].map((s) => { const e = []; validate(inst, s, baseId, path, c, e, depth + 1); return e; });
         const passing = results.filter((e) => !e.length).length;
-        if (kw === 'anyOf' && passing === 0) errs.push({ path, code: c, msg: `None of the allowed alternatives is satisfied: ${altText(schema[kw])}` });
+        if (kw === 'anyOf' && passing === 0) errs.push({ path, code: ck('anyOf'), msg: `None of the allowed alternatives is satisfied: ${altText(schema[kw])}` });
         if (kw === 'oneOf' && passing !== 1) errs.push({ path, code: c, msg: passing ? 'More than one alternative matches (exactly one allowed)' : `None of the alternatives is satisfied: ${altText(schema[kw])}` });
       }
-      if (schema.not) { const e = []; validate(inst, schema.not, baseId, path, c, e, depth + 1); if (!e.length) errs.push({ path, code: c, msg: 'Value matches a forbidden form' }); }
+      if (schema.if !== undefined) {
+        const ie = []; validate(inst, schema.if, baseId, path, c, ie, depth + 1);
+        if (!ie.length) { if (schema.then !== undefined) validate(inst, schema.then, baseId, path, c, errs, depth + 1); }
+        else if (schema.else === false) {
+          // "must match the `if` schema": report why it did not, under this field's code
+          const fc = ck('false');
+          if (ie.length) ie.forEach((e) => errs.push({ ...e, code: fc || e.code }));
+          else errs.push({ path, code: fc, msg: 'Value does not have the required form' });
+        } else if (schema.else !== undefined) validate(inst, schema.else, baseId, path, c, errs, depth + 1);
+      }
+      if (schema.not) {
+        const e = []; validate(inst, schema.not, baseId, path, c, e, depth + 1);
+        if (!e.length) {
+          const n = schema.not; const keys = Object.keys(n);
+          const msg = !keys.length ? 'This field must not be given here (it does not apply to this battery type / view)'
+            : keys.length === 1 && Array.isArray(n.required) ? `${n.required.map((r) => `"${r}"`).join(', ')} must not be given here`
+            : 'Value matches a forbidden form';
+          errs.push({ path: keys.length === 1 && Array.isArray(n.required) && n.required.length === 1 ? `${path}/${n.required[0]}` : path, code: ck('not'), msg });
+        }
+      }
       if (schema.type) {
         const ts = Array.isArray(schema.type) ? schema.type : [schema.type];
-        if (!ts.some((t) => typeOk(inst, t))) { errs.push({ path, code: c, msg: `Wrong type: expected ${ts.join(' or ')}, got ${typeOf(inst)} ${show(inst)}` }); return; }
+        if (!ts.some((t) => typeOk(inst, t))) { errs.push({ path, code: ck('type'), msg: `Wrong type: expected ${ts.join(' or ')}, got ${typeOf(inst)} ${show(inst)}` }); return; }
       }
-      if ('const' in schema && !deepEq(inst, schema.const)) errs.push({ path, code: c, msg: `Must be exactly ${show(schema.const)} (got ${show(inst)})` });
-      if (schema.enum && !schema.enum.some((e) => deepEq(e, inst))) errs.push({ path, code: c, msg: `Must be one of ${schema.enum.map(show).join(', ')}` });
+      if ('const' in schema && !deepEq(inst, schema.const)) errs.push({ path, code: ck('const'), msg: `Must be exactly ${show(schema.const)} (got ${show(inst)})` });
+      if (schema.enum && !schema.enum.some((e) => deepEq(e, inst))) errs.push({ path, code: ck('enum'), msg: `Must be one of ${schema.enum.map(show).join(', ')}` });
       if (typeof inst === 'string') {
-        if (schema.minLength != null && [...inst].length < schema.minLength) errs.push({ path, code: c, msg: schema.minLength === 1 ? 'Must not be empty' : `Must be at least ${schema.minLength} characters` });
+        if (schema.minLength != null && [...inst].length < schema.minLength) errs.push({ path, code: ck('minLength'), msg: schema.minLength === 1 ? 'Must not be empty' : `Must be at least ${schema.minLength} characters` });
         if (schema.maxLength != null && [...inst].length > schema.maxLength) errs.push({ path, code: c, msg: `Must be at most ${schema.maxLength} characters` });
-        if (schema.pattern) { let re; try { re = new RegExp(schema.pattern, 'u'); } catch (e) { re = new RegExp(schema.pattern); } if (!re.test(inst)) errs.push({ path, code: c, msg: `Value ${show(inst)} does not match the required pattern ${schema.pattern}` }); }
-        if (schema.format && FORMATS[schema.format] && !FORMATS[schema.format].test(inst)) errs.push({ path, code: c, msg: `Value ${show(inst)} is not a valid ${schema.format}` });
+        if (schema.pattern) { let re; try { re = new RegExp(schema.pattern, 'u'); } catch (e) { re = new RegExp(schema.pattern); } if (!re.test(inst)) errs.push({ path, code: ck('pattern'), msg: `Value ${show(inst)} does not match the required pattern ${schema.pattern}` }); }
+        if (schema.format && FORMATS[schema.format] && !FORMATS[schema.format].test(inst)) errs.push({ path, code: ck('format'), msg: `Value ${show(inst)} is not a valid ${schema.format}` });
       }
       if (typeof inst === 'number') {
-        if (schema.minimum != null && inst < schema.minimum) errs.push({ path, code: c, msg: `Must be ${schema.minimum} or more (got ${inst})` });
+        if (schema.minimum != null && inst < schema.minimum) errs.push({ path, code: ck('minimum'), msg: `Must be ${schema.minimum} or more (got ${inst})` });
         if (schema.maximum != null && inst > schema.maximum) errs.push({ path, code: c, msg: `Must be ${schema.maximum} or less (got ${inst})` });
         if (schema.exclusiveMinimum != null && inst <= schema.exclusiveMinimum) errs.push({ path, code: c, msg: `Must be greater than ${schema.exclusiveMinimum}` });
         if (schema.exclusiveMaximum != null && inst >= schema.exclusiveMaximum) errs.push({ path, code: c, msg: `Must be less than ${schema.exclusiveMaximum}` });
       }
       if (Array.isArray(inst)) {
-        if (schema.minItems != null && inst.length < schema.minItems) errs.push({ path, code: c, msg: `Needs at least ${schema.minItems} entr${schema.minItems === 1 ? 'y' : 'ies'}` });
+        if (schema.minItems != null && inst.length < schema.minItems) errs.push({ path, code: ck('minItems'), msg: `Needs at least ${schema.minItems} entr${schema.minItems === 1 ? 'y' : 'ies'}` });
         if (schema.maxItems != null && inst.length > schema.maxItems) errs.push({ path, code: c, msg: `At most ${schema.maxItems} entries allowed` });
-        if (schema.uniqueItems) { const seen = new Set(); inst.forEach((x) => { const k = JSON.stringify(x); if (seen.has(k)) errs.push({ path, code: c, msg: `Duplicate entry ${show(x)}` }); seen.add(k); }); }
+        if (schema.uniqueItems) { const seen = new Set(); inst.forEach((x) => { const k = JSON.stringify(x); if (seen.has(k)) errs.push({ path, code: ck('uniqueItems'), msg: `Duplicate entry ${show(x)}` }); seen.add(k); }); }
+        if (schema.contains !== undefined) {
+          const n = inst.filter((x) => { const e = []; validate(x, schema.contains, baseId, path, c, e, depth + 1); return !e.length; }).length;
+          const mn = schema.minContains != null ? schema.minContains : 1, mx = schema.maxContains;
+          const what = schema.contains && schema.contains.pattern ? `matching ${schema.contains.pattern}` : 'of the required form';
+          if (n < mn) errs.push({ path, code: ck('contains'), msg: mn === 1 ? `The list needs an entry ${what}` : `The list needs at least ${mn} entries ${what} (found ${n})` });
+          else if (mx != null && n > mx) errs.push({ path, code: ck('maxContains') || ck('contains'), msg: `The list may have at most ${mx} entr${mx === 1 ? 'y' : 'ies'} ${what} (found ${n})` });
+        }
         if (schema.items && typeof schema.items === 'object') inst.forEach((x, i) => validate(x, schema.items, baseId, `${path}/${i}`, c, errs, depth + 1));
       }
       if (inst && typeof inst === 'object' && !Array.isArray(inst)) {
         const props = schema.properties || {};
-        for (const k of schema.required || []) if (!(k in inst)) errs.push({ path: `${path}/${k}`, code: (props[k] && props[k].message && props[k].message.type) || c, msg: `Mandatory field "${k}" is missing`, missing: true });
+        for (const k of schema.required || []) if (!(k in inst)) errs.push({ path: `${path}/${k}`, code: E.errCode(props[k]) || ck('required'), msg: `Mandatory field "${k}" is missing`, missing: true });
         for (const [k, ps] of Object.entries(props)) if (k in inst) validate(inst[k], ps, baseId, `${path}/${k}`, c, errs, depth + 1);
-        if (schema.additionalProperties === false) for (const k of Object.keys(inst)) if (!(k in props)) errs.push({ path: `${path}/${k}`, code: c, msg: `Field "${k}" is not allowed in this group` });
+        if (schema.additionalProperties === false) for (const k of Object.keys(inst)) if (!(k in props)) errs.push({ path: `${path}/${k}`, code: ck('additionalProperties'), msg: `Field "${k}" is not allowed in this group` });
         else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') for (const k of Object.keys(inst)) if (!(k in props)) validate(inst[k], schema.additionalProperties, baseId, `${path}/${k}`, c, errs, depth + 1);
-        if (schema.propertyNames) for (const k of Object.keys(inst)) { const e = []; validate(k, schema.propertyNames, baseId, path, c, e, depth + 1); if (e.length) errs.push({ path, code: c, msg: `Key "${k}" is not allowed here (${schema.propertyNames.pattern ? 'keys must match ' + schema.propertyNames.pattern : 'invalid key'})` }); }
+        if (schema.propertyNames) for (const k of Object.keys(inst)) { const e = []; validate(k, schema.propertyNames, baseId, path, c, e, depth + 1); if (e.length) errs.push({ path, code: ck('propertyNames'), msg: `Key "${k}" is not allowed here (${schema.propertyNames.pattern ? 'keys must match ' + schema.propertyNames.pattern : 'invalid key'})` }); }
         const n = Object.keys(inst).length;
         if (schema.minProperties != null && n < schema.minProperties) errs.push({ path, code: c, msg: `Needs at least ${schema.minProperties} entr${schema.minProperties === 1 ? 'y' : 'ies'}` });
         if (schema.maxProperties != null && n > schema.maxProperties) errs.push({ path, code: c, msg: `At most ${schema.maxProperties} entries allowed` });
-        for (const [k, deps] of Object.entries(schema.dependentRequired || {})) if (k in inst) for (const d of deps) if (!(d in inst)) errs.push({ path: `${path}/${d}`, code: c, msg: `"${d}" is required when "${k}" is given` });
+        for (const [k, deps] of Object.entries(schema.dependentRequired || {})) if (k in inst) for (const d of deps) if (!(d in inst)) errs.push({ path: `${path}/${d}`, code: ck('dependentRequired'), msg: `"${d}" is required when "${k}" is given` });
       }
     }
     function altText(alts) { return alts.map((a) => (a.required ? a.required.join(' + ') : a.$ref ? a.$ref.split('/').pop() : 'alternative')).join('  |  '); }
@@ -901,8 +992,9 @@ buffer/index.js:
           for (const v of navigate(val, ch.sub)) if (['string', 'boolean', 'number'].includes(typeof v) && !ch.allowed.includes(v)) errs.push({ path: where + (ch.sub.length ? '/' + ch.sub.join('/') : ''), code: ch.code, msg: `Value ${show(v)} is not allowed here; expected ${ch.allowed.map((a) => labelOf(a)).join(' or ')}`, shacl: ch.src });
         } else if (ch.type === 'inScheme') {
           const sc = M.schemes[ch.scheme]; if (!sc) continue;
-          const ok = new Set(sc.concepts.map((c) => c.iri));
-          for (const v of navigate(val, [])) if (typeof v === 'string' && !ok.has(v)) errs.push({ path: where, code: ch.code, msg: `${show(v)} is not an entry of the code list "${sc.title}"`, shacl: ch.src });
+          const norm = (x) => (ch.ci ? String(x).toLowerCase() : String(x));
+          const ok = new Set(sc.concepts.map((c) => norm(ch.byNotation ? c.notation : c.iri)));
+          for (const v of navigate(val, [])) if (typeof v === 'string' && !ok.has(norm(v))) errs.push({ path: where, code: ch.code, msg: `${show(v)} is not an entry of the code list "${sc.title}"`, shacl: ch.src });
         } else if (ch.type === 'qualified') {
           const arr = Array.isArray(val) ? val : [val]; let re; try { re = new RegExp(ch.pattern); } catch (e) { continue; }
           const n = arr.filter((x) => typeof x === 'string' && re.test(x)).length;
@@ -911,13 +1003,13 @@ buffer/index.js:
       }
       return errs;
     }
-    function labelOf(iri) { if (typeof iri !== 'string') return JSON.stringify(iri); const c = M.concepts[iri]; return c ? `${c.label || c.notation} (…#${c.notation})` : iri; }
+    function labelOf(v) { if (typeof v !== 'string') return JSON.stringify(v); const c = root.DPPEngine.codeConcept(M, v); return c ? (M.codesAsNotation ? `"${c.notation}" (${c.label || c.notation})` : `${c.label || c.notation} (…#${c.notation})`) : JSON.stringify(v); }
 
     /* public: check a document for a sub-group and a set of views */
     function check(doc, sgKey, views) {
       const out = [];
       const sg = sgKey && sgKey !== 'core' ? M.layers[sgKey] : null;
-      const productKey = sg ? `product/${sg.product}` : M.layerOrder.find((k) => M.layers[k].kind === 'product');
+      const productKey = M.layerOrder.find((k) => M.layers[k].kind === 'product' && (!sg || M.layers[k].product === sg.product));
       for (const v of views) {
         const metas = M.schemaMetas.filter((m) => m.view === v);
         const coreMeta = M.schemaMetas.find((m) => M.layers[m.layerKey] && M.layers[m.layerKey].kind === 'core' && m.json.properties);
@@ -1050,7 +1142,9 @@ buffer/index.js:
   const REF_NAMES = { multiLanguage: 'Multilingual text', unitValue: 'Measured value (number + unit)', unitValueWithRange: 'Measured value + test conditions', relatedResource: 'Link to a document', valueRange: 'Value range', histogram: 'Histogram' };
   const LANG_RE = '^[A-Za-z]{2}-[A-Za-z]{2}$';
   function schemeOf(iri) { return iri && st.M.schemes[iri]; }
-  function conceptLabel(iri) { if (typeof iri !== 'string') return JSON.stringify(iri); const c = st.M.concepts[iri]; return c ? c.label || c.notation : localName(iri); }
+  const codeConcept = (v, scheme) => E.codeConcept(st.M, v, scheme);
+  const codeValue = (c) => E.codeValue(st.M, c);
+  function conceptLabel(iri) { if (typeof iri !== 'string') return JSON.stringify(iri); const c = codeConcept(iri); return c ? c.label || c.notation : localName(iri); }
   /* -- fieldlogic -- */
   function typeLabel(f) {
     const t = f.target || f.merged; const isArr = f.merged.type === 'array';
@@ -1074,6 +1168,11 @@ buffer/index.js:
     return `Must match the pattern <code>${esc(p)}</code>`;
   }
   function releaseExample(p) {
+    const M = st.M; const r = Object.values(M.releaseRules || {}).find((x) => x.pattern === p);
+    if (r) {
+      if (M.layers[r.layerKey]) return M.layers[r.layerKey].specId;
+      if (/^__subgroups:/.test(r.layerKey)) { const prod = r.layerKey.split(':')[1]; const sg = (st.sg && M.layers[st.sg]) || M.subgroups.find((l) => l.product === prod); if (sg) return sg.specId; }
+    }
     const s = p.replace(/^\^/, '').replace(/\$$/, '').replace(/\\\./g, '.');
     const L = Object.values(st.M.layers).find((l) => s.includes('/' + l.key + '/')) || st.M.layers.core;
     return s.replace(/\(core\|[^$]*$/, 'core/' + (L ? L.version : '1.0.0')).replace(/\\d\+\.\\d\+\.\\d\+/, L ? L.version : '1.0.0');
@@ -1085,7 +1184,7 @@ buffer/index.js:
       if (m.minItems) add(`At least ${m.minItems} entr${m.minItems === 1 ? 'y' : 'ies'} in the list`);
       if (m.uniqueItems) add('No duplicate entries in the list');
     }
-    if (f.vocab) { const sc = schemeOf(f.vocab); add(`Use the full code IRI from the list ${sc ? '“' + esc(sc.title) + '”' : `<code>${esc(f.vocab)}</code>`} — see allowed values below`); }
+    if (f.vocab) { const sc = schemeOf(f.vocab); add(`Use ${st.M.codesAsNotation ? 'the code' : 'the full code IRI'} from the list ${sc ? '“' + esc(sc.title) + '”' : `<code>${esc(f.vocab)}</code>`} — see allowed values below`); }
     else if (t.pattern) add(patternText(t.pattern));
     if (t.format === 'date-time') add('ISO 8601 date-time with time zone, e.g. 2025-08-22T03:12:00Z');
     if (t.format === 'uri') add('A complete URI, e.g. https://… or mailto:…');
@@ -1107,8 +1206,11 @@ buffer/index.js:
   }
 
   /* requirement per sub-group */
+  const forbidden = (o) => { const n = o.field && o.field.node; return !!(n && n.not && typeof n.not === 'object' && !Object.keys(n.not).length); };
   function reqStatus(a, sgKey) {
+    if (sgKey) { const fb = a.occurrences.find((o) => o.layerKey === sgKey && forbidden(o)); if (fb) return { s: 'N', occ: fb }; }
     for (const o of a.occurrences) {
+      if (forbidden(o)) continue;
       const L = st.M.layers[o.layerKey];
       if (!L || L.kind !== 'subgroup' || !sgKey || o.layerKey === sgKey) return { s: o.required ? 'M' : o.conditional ? 'C' : 'O', occ: o };
     }
@@ -1129,14 +1231,14 @@ buffer/index.js:
   function primaryLayer(a) { return a.occurrences[0] ? a.occurrences[0].layerKey : ''; }
   function unitsFor(a, sub) { const s = new Set(); st.M.checks.filter((c) => c.type === 'fixed' && c.key === a.key && c.sub.join('.') === sub).forEach((c) => c.allowed.forEach((x) => s.add(x))); return [...s]; }
   /* -- unitshort -- */
-  function unitShort(iri) { const c = st.M.concepts[iri]; return c ? (c.altLabels[0] || c.label || c.notation) : localName(iri); }
+  function unitShort(iri) { const c = codeConcept(iri); return c ? (c.altLabels[0] || c.label || c.notation) : localName(iri); }
   /* -- template+json -- */
   function templateValue(f, mandOnly, depth = 0) {
     const t = f.target || f.merged; const isArr = f.merged.type === 'array';
     let v;
     const fx = st.M.checks.find((c) => c.type === 'fixed' && c.key === f.key && !c.sub.length);
     if (fx) v = fx.allowed[0];
-    else if (f.vocab) { const sc = schemeOf(f.vocab); v = sc && sc.concepts[0] ? sc.concepts[0].iri : `<code from ${f.vocab}>`; }
+    else if (f.vocab) { const sc = schemeOf(f.vocab); v = sc && sc.concepts[0] ? codeValue(sc.concepts[0]) : `<code from ${f.vocab}>`; }
     else if (f.children.length && depth < 6) {
       v = {}; const alts = (t.anyOf || []).filter((x) => x.required); const firstAlt = alts[0] ? new Set(alts[0].required) : null;
       for (const ch of f.children) {
@@ -1162,7 +1264,7 @@ buffer/index.js:
       const ks = Object.keys(v); if (!ks.length) return '{}';
       return '{\n' + ks.map((k) => { const p = path ? path + '.' + k : k; const known = linkKeys && st.M.attrs[p]; return pad + (known ? `<a class="k" data-act="attr" data-key="${esc(p)}">"${esc(k)}"</a>` : `<span class="k" style="cursor:default">"${esc(k)}"</span>`) + ': ' + jsonHtml(v[k], p, ind + 1, labels, linkKeys); }).join(',\n') + '\n' + pad0 + '}';
     }
-    if (typeof v === 'string') { const c = st.M.concepts[v]; return `<span class="s" ${c ? `title="${esc(c.label || c.notation)}"` : ''}>${esc(JSON.stringify(v))}</span>${labels && c ? ` <span class="lbl">// ${esc(c.label || c.notation)}</span>` : ''}`; }
+    if (typeof v === 'string') { const c = st.M.concepts[v] || (st.M.codesAsNotation && /^[A-Za-z][\w-]*$/.test(v) ? codeConcept(v) : null); return `<span class="s" ${c ? `title="${esc(c.label || c.notation)}"` : ''}>${esc(JSON.stringify(v))}</span>${labels && c ? ` <span class="lbl">// ${esc(c.label || c.notation)}</span>` : ''}`; }
     if (typeof v === 'number') return `<span class="n">${v}</span>`;
     return `<span class="b">${esc(JSON.stringify(v))}</span>`;
   }
@@ -1184,12 +1286,12 @@ buffer/index.js:
     const exVal = (k) => { for (const ex of exs) { const v = E.getPath(ex.json, k); if (v !== undefined) return v; } return undefined; };
     const tops = M.attrOrder.map((k) => M.attrs[k]).filter((a) => isTop(a) && a.occurrences.some((o) => views.has(o.view)));
     for (const a of tops) {
-      const r = reqStatus(a, sgKey); if (!r.s) continue; if (mandOnly && r.s !== 'M') continue;
-      if (a.key === 'contentSpecificationIds') { doc[a.key] = M.layerOrder.filter((k) => { const L = M.layers[k]; return L.kind === 'core' ? views.has('pub') : L.kind === 'product' || k === sgKey; }).map((k) => `https://repository.product-passport.ec.europa.eu/${k}/${M.layers[k].version}`); continue; }
+      const r = reqStatus(a, sgKey); if (!r.s || r.s === 'N') continue; if (mandOnly && r.s !== 'M') continue;
+      if (a.key === 'contentSpecificationIds') { doc[a.key] = M.layerOrder.filter((k) => { const L = M.layers[k]; return L.kind === 'core' ? views.has('pub') : L.kind === 'product' || k === sgKey; }).map((k) => M.layers[k].specId); continue; }
       const ev = mandOnly ? undefined : exVal(a.key);
       doc[a.key] = ev !== undefined ? ev : templateValue(a.field, mandOnly);
     }
-    if (sg) { const cat = Object.values(M.concepts).find((c) => /battery-category|category/.test((c.schemes[0] || '')) && matchSg(c.altLabels[0] || c.notation, sg)); if (cat && 'batteryCategory' in doc) doc.batteryCategory = cat.iri; }
+    if (sg) { const cat = Object.values(M.concepts).find((c) => /battery-category|category/.test((c.schemes[0] || '')) && matchSg(c.altLabels[0] || c.notation, sg)); if (cat && 'batteryCategory' in doc) doc.batteryCategory = codeValue(cat); }
     return doc;
   }
   /* -- detect -- */
@@ -1208,8 +1310,9 @@ buffer/index.js:
     if (!Object.keys(doc).length) { const ex = st.M.examples[0]; doc = JSON.parse(JSON.stringify(ex.json)); }
     const firstReq = Object.keys(doc).find((k) => st.M.attrs[k] && st.M.attrs[k].occurrences.some((o) => o.required) && k !== 'contentSpecificationIds');
     if (firstReq) delete doc[firstReq];
-    for (const k of Object.keys(doc)) { const v = doc[k]; if (v && typeof v === 'object' && typeof v.unit === 'string' && v.unit.includes('#')) { v.unit = v.unit.split('#')[0] + '#volt' === v.unit ? v.unit.split('#')[0] + '#kilogram' : v.unit.split('#')[0] + '#volt'; break; } }
-    for (const k of Object.keys(doc)) { if (Array.isArray(doc[k]) && typeof doc[k][0] === 'string' && doc[k][0].includes('#') && k !== 'contentSpecificationIds') { doc[k] = [doc[k][0] + 'Typo']; break; } }
+    if (st.M.codesAsNotation) { for (const k of Object.keys(doc)) { const v = doc[k]; if (v && typeof v === 'object' && typeof v.unit === 'string') { v.unit = v.unit === 'volt' ? 'kilogram' : 'volt'; break; } } }
+    else for (const k of Object.keys(doc)) { const v = doc[k]; if (v && typeof v === 'object' && typeof v.unit === 'string' && v.unit.includes('#')) { v.unit = v.unit.split('#')[0] + '#volt' === v.unit ? v.unit.split('#')[0] + '#kilogram' : v.unit.split('#')[0] + '#volt'; break; } }
+    for (const k of Object.keys(doc)) { if (Array.isArray(doc[k]) && typeof doc[k][0] === 'string' && (st.M.codesAsNotation ? st.M.attrs[k] && st.M.attrs[k].field.vocab : doc[k][0].includes('#')) && k !== 'contentSpecificationIds') { doc[k] = [doc[k][0] + 'Typo']; break; } }
     for (const k of Object.keys(doc)) { const v = doc[k]; if (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every((x) => /^[A-Za-z]{2}-[A-Za-z]{2}$/.test(x)) && Object.keys(v).length) { doc[k] = { english: Object.values(v)[0] }; break; } }
     doc.myCustomField = 'not in the model';
     st.chk.text = JSON.stringify(doc, null, 2); ta.value = st.chk.text; runCheck();
@@ -1337,7 +1440,7 @@ buffer/index.js:
   const viewIcon = (v) => ic(v === 'pub' ? 'globe' : 'lock', 14);
   const viewName = (v) => { const V = st.M.views[v]; return V ? (V.short === 'Public' ? 'Public' : V.short) : v; };
   const tops = () => st.M.attrOrder.map((k) => st.M.attrs[k]).filter(isTop);
-  const applicable = (a) => !st.sg || !!reqStatus(a, st.sg).s;
+  const applicable = (a) => { if (!st.sg) return true; const s = reqStatus(a, st.sg).s; return !!s && s !== 'N'; };
   const isMand = (a) => (st.sg ? reqStatus(a, st.sg).s === 'M' : a.occurrences.some((o) => o.required));
   function srcWord(a) {
     const ks = [...new Set(a.occurrences.map((o) => o.layerKey))];
@@ -1458,7 +1561,7 @@ buffer/index.js:
     }).join('');
     const core = M.schemaMetas.find((m) => M.layers[m.layerKey] && M.layers[m.layerKey].kind === 'core' && m.json.required);
     const coreReq = core ? core.json.required : [];
-    const relByLayer = {}; M.checks.filter((c) => c.type === 'qualified' && c.key === 'contentSpecificationIds').forEach((c) => { relByLayer[c.src.layerKey] = c; });
+    const relRules = Object.values(M.releaseRules || {}).sort((a, b) => (M.layerOrder.indexOf(a.layerKey) + 1 || 99) - (M.layerOrder.indexOf(b.layerKey) + 1 || 99));
     const fixedTop = M.checks.filter((c) => c.type === 'fixed' && c.sub.length === 0 && !c.key.includes('.'));
     const unk = M.checks.find((c) => c.type === 'unknown');
     const fk = {}; M.files.forEach((f) => { fk[f.kind] = (fk[f.kind] || 0) + 1; });
@@ -1481,9 +1584,9 @@ buffer/index.js:
       <h2>Rules every passport must pass</h2>
       <div class="rulelist">
         <div class="card"><h3 style="margin-top:0">Mandatory core fields</h3><ul class="rules">${coreReq.map((k) => `<li><a data-act="attr" data-key="${esc(k)}">${esc(M.attrs[k] ? M.attrs[k].label : k)}</a> <span class="faint mono xs">${esc(k)}</span></li>`).join('')}</ul></div>
-        <div class="card"><h3 style="margin-top:0">Declare the releases you follow</h3><p class="small muted" style="margin:0 0 6px"><code>contentSpecificationIds</code> lists one release per layer:</p><ul class="rules">${Object.values(relByLayer).filter((c) => !st.sg || M.layers[c.src.layerKey].kind !== 'subgroup' || c.src.layerKey === st.sg).map((c) => `<li><span class="mono xs">${esc(releaseExample(c.pattern))}</span></li>`).join('') || '<li class="faint">None found</li>'}</ul></div>
+        <div class="card"><h3 style="margin-top:0">Declare the releases you follow</h3><p class="small muted" style="margin:0 0 6px"><code>contentSpecificationIds</code> lists one release per layer:</p><ul class="rules">${relRules.filter((r) => !st.sg || !M.layers[r.layerKey] || M.layers[r.layerKey].kind !== 'subgroup' || r.layerKey === st.sg).map((r) => `<li><span class="mono xs">${esc(releaseExample(r.pattern))}</span></li>`).join('') || '<li class="faint">None found</li>'}</ul></div>
         <div class="card"><h3 style="margin-top:0">Fixed values</h3><ul class="rules">${fixedTop.map((c) => `<li><a data-act="attr" data-key="${esc(c.key)}">${esc(c.key)}</a> must be <b>${c.allowed.map((x) => esc(conceptLabel(x))).join(' or ')}</b></li>`).join('')}<li>Each measured value has a fixed unit (see the field's Values tab)</li>${unk ? '<li>No fields outside the data model</li>' : ''}</ul></div>
-        <div class="card"><h3 style="margin-top:0">Value formats</h3><ul class="rules"><li><b>Codes</b> are full web addresses from a code list</li><li><b>Measured values</b> are <code>{"unit": …, "value": …}</code></li><li><b>Multilingual text</b> is keyed by language: <code>{"en-IE": "…"}</code></li><li><b>Documents</b> are links with a content type</li></ul></div>
+        <div class="card"><h3 style="margin-top:0">Value formats</h3><ul class="rules"><li><b>Codes</b> are ${M.codesAsNotation ? 'short codes from a code list, e.g. <code>"validStatus"</code>' : 'full web addresses from a code list'}</li><li><b>Measured values</b> are <code>{"unit": …, "value": …}</code></li><li><b>Multilingual text</b> is keyed by language: <code>{"en-IE": "…"}</code></li><li><b>Documents</b> are links with a content type</li></ul></div>
       </div>
       <h2>What's in the package</h2>
       <div class="card flush"><table class="tbl"><tr><th>Part</th><th>Files</th><th>What it holds</th></tr>${kinds.map(([k, t, d]) => `<tr><td>${t}</td><td>${fk[k] || 0}</td><td class="muted">${d}</td></tr>`).join('')}</table></div>
@@ -1586,7 +1689,7 @@ buffer/index.js:
     return `<ul class="rules"><li><b>Format:</b> ${esc(typeLabel(x.f))}</li>${jsonRules(x.f).map((r) => `<li>${r}</li>`).join('')}
         ${units.length ? `<li><b>Unit:</b> ${units.map((u) => `${esc(conceptLabel(u))} <code>${esc(u)}</code>`).join(' or ')}</li>` : ''}
         ${ru.length ? `<li><b>Test-condition unit:</b> ${ru.map((u) => `${esc(conceptLabel(u))} <code>${esc(u)}</code>`).join(' or ')}</li>` : ''}</ul>
-      ${x.sc ? `<h3>Allowed values · ${esc(x.sc.title)}</h3><div class="card flush"><table class="tbl"><tr><th>Label</th><th>Value to use in the JSON</th></tr>${x.sc.concepts.map((v) => `<tr><td>${esc(v.label || v.notation)}${v.altLabels.length ? `<div class="xs faint">${esc(v.altLabels.join(' · '))}</div>` : ''}</td><td class="mono xs">${esc(v.iri)} ${copyBtn(v.iri)}</td></tr>`).join('')}</table></div>` : x.f.vocab ? `<div class="note">Values come from <code>${esc(x.f.vocab)}</code>, which is not in this package.</div>` : ''}
+      ${x.sc ? `<h3>Allowed values · ${esc(x.sc.title)}</h3><div class="card flush"><table class="tbl"><tr><th>Label</th><th>Value to use in the JSON</th></tr>${x.sc.concepts.map((v) => `<tr><td>${esc(v.label || v.notation)}${v.altLabels.length ? `<div class="xs faint">${esc(v.altLabels.join(' · '))}</div>` : ''}</td><td class="mono xs">${esc(codeValue(v))} ${copyBtn(codeValue(v))}</td></tr>`).join('')}</table></div>` : x.f.vocab ? `<div class="note">Values come from <code>${esc(x.f.vocab)}</code>, which is not in this package.</div>` : ''}
       <h3>Template</h3><pre class="json">${jsonHtml({ [a.name]: templateValue(x.f, false) }, '', 0, true, false)}</pre>`;
   }
   function rulesHtml(rules) { if (!rules || !rules.length) return ''; return `<ul class="rules">${rules.map((r) => `<li>${r.html}${r.code ? ' ' + codeLink(r.code) : ''}${r.sparql ? ` <details style="display:inline"><summary>query</summary><pre class="json">${esc(r.sparql.trim())}</pre></details>` : ''}${rulesHtml(r.children)}</li>`).join('')}</ul>`; }
@@ -1622,9 +1725,9 @@ buffer/index.js:
     const sel = (st.codeScheme && M.schemes[st.codeScheme]) || lists[0];
     if (!sel) return '<div class="empty"><div><h2>No code lists in this package</h2></div></div>';
     const users = M.attrOrder.map((k) => M.attrs[k]).filter((a) => a.field.vocab === sel.iri);
-    const unitUsers = [...new Set(M.checks.filter((c) => c.type === 'fixed' && c.allowed.some((x) => typeof x === 'string' && x.startsWith(sel.iri + '#'))).map((c) => c.key))];
+    const unitUsers = [...new Set(M.checks.filter((c) => c.type === 'fixed' && c.allowed.some((x) => typeof x === 'string' && (M.codesAsNotation ? !!sel.byNotation[x.toLowerCase()] : x.startsWith(sel.iri + '#')))).map((c) => c.key))];
     return `<div class="split wide-list has-sel">
-      <div class="listpane"><div class="tools"><span class="small muted">${lists.length} code lists. Fields marked “Code from list” take one of these values, written as the full web address.</span></div><div class="scroll">
+      <div class="listpane"><div class="tools"><span class="small muted">${lists.length} code lists. Fields marked “Code from list” take one of these values, written as ${M.codesAsNotation ? 'the code shown' : 'the full web address'}.</span></div><div class="scroll">
         ${lists.map((s) => `<button class="row ${s === sel ? 'on' : ''}" data-act="scheme" data-iri="${esc(s.iri)}"><div class="t"><span class="nm">${esc(s.title.replace(/\s*Vocabulary$/i, ''))}</span><span class="st st-O">${s.concepts.length}</span></div><div class="sub">${esc(s.notation)} · ${esc(M.layers[s.layerKey] ? layerWord(s.layerKey) : '')}</div></button>`).join('')}
       </div></div>
       <div class="pane detail"><div class="inner">
@@ -1633,7 +1736,7 @@ buffer/index.js:
         ${users.length ? `<dt>Used by</dt><dd class="small">${linkList(users.map((a) => a.key))}</dd>` : ''}${unitUsers.length ? `<dt>Units fixed for</dt><dd class="small">${linkList(unitUsers)}</dd>` : ''}</dl>
         <h3>${sel.concepts.length} values</h3>
         <div class="card flush"><table class="tbl"><tr><th>Label</th><th>Value to use in the JSON</th><th>Notes</th></tr>
-        ${sel.concepts.map((x) => `<tr><td><b style="font-weight:500">${esc(x.label || x.notation)}</b>${x.altLabels.length ? `<div class="xs faint">${esc(x.altLabels.join(' · '))}</div>` : ''}</td><td class="mono xs">${esc(x.iri)} ${copyBtn(x.iri)}</td><td class="small muted">${esc(x.definition || x.scopeNote || '')}${fixedFor(x.iri)}${x.status && x.status !== 'CURRENT' ? ` <span class="pill C">${esc(x.status)}</span>` : ''}</td></tr>`).join('')}</table></div>
+        ${sel.concepts.map((x) => `<tr><td><b style="font-weight:500">${esc(x.label || x.notation)}</b>${x.altLabels.length ? `<div class="xs faint">${esc(x.altLabels.join(' · '))}</div>` : ''}</td><td class="mono xs">${esc(codeValue(x))} ${copyBtn(codeValue(x))}</td><td class="small muted">${esc(x.definition || x.scopeNote || '')}${fixedFor(x.iri)}${x.status && x.status !== 'CURRENT' ? ` <span class="pill C">${esc(x.status)}</span>` : ''}</td></tr>`).join('')}</table></div>
       </div></div></div>`;
   }
 
@@ -1735,7 +1838,7 @@ buffer/index.js:
     if (c.auto) {
       const d = detectFromDoc(doc); sg = d.sg; views = d.views; c.views = new Set(d.views);
       const ids = Array.isArray(doc.contentSpecificationIds) ? doc.contentSpecificationIds.filter((x) => typeof x === 'string') : [];
-      if (ids.length && !ids.some((x) => /\/product\//.test(x))) { sg = 'core'; views = new Set([M.viewOrder.find((v) => M.views[v].includesCore) || M.viewOrder[0]]); }
+      if (ids.length && !ids.some((x) => /\/products?\//.test(x))) { sg = 'core'; views = new Set([M.viewOrder.find((v) => M.views[v].includesCore) || M.viewOrder[0]]); }
     } else { views = c.views.size ? c.views : new Set([M.viewOrder[0]]); }
     const vlist = M.viewOrder.filter((v) => views.has(v));
     c.results = { errors: st.V.check(doc, sg || null, vlist), views: vlist, sgName: sg === 'core' ? 'Core only' : sg ? M.layers[sg].name : 'product level' };

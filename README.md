@@ -60,11 +60,11 @@ DPP Explorer works out the structure from the files themselves:
 |---|---|
 | `vocabs/*.ttl` (SKOS) | Field names and definitions, legal basis, access level and per-sub-group obligations (from `skos:scopeNote`), code lists and the error-message catalogue |
 | `shapes/*.ttl` (SHACL) | Cardinality, data types, fixed units and values, code-list checks and the error code for each rule |
-| `schemas/*.json` (JSON Schema) | JSON field names, nesting, formats and value rules, mandatory and "one of" groups |
+| `schemas/*.json` (JSON Schema) | JSON field names, nesting, formats and value rules, mandatory and "one of" groups, and the error code for each rule (`errorMessage`) |
 | `contexts/*.jsonld` | The semantic identifier behind each JSON field |
 | `tests/**/*.json` | Example passports, shown alongside each field |
 
-Folder paths of the form `core/<version>/…`, `product/<group>/<version>/…` and `product/<group>/subgroup/<code>/<version>/…` give the layers and their releases.
+Folder paths of the form `core/<version>/…`, `products/<group>/<version>/…` and `products/<group>/subgroups/<code>/<version>/…` give the layers and their releases. Packages from before release 2.0.0, which use `product/…/subgroup/…`, still load.
 
 ## About the checker
 
